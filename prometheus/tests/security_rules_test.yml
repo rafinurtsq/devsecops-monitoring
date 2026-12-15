@@ -1,0 +1,40 @@
+# Unit test alert rules:  promtool test rules prometheus/tests/security_rules_test.yml
+rule_files:
+  - ../rules/security_rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # 30 failed login/menit (2 per 4 detik ~ 0.5/s) -> SSHBruteForceDetected firing
+  - interval: 15s
+    input_series:
+      - series: 'auth_failed_total{job="node-exporter",instance="docker-host"}'
+        values: '0+8x40'
+      - series: 'http_requests_total{job="nginxlog",instance="nginx-app",status="401",method="GET"}'
+        values: '0+20x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SSHBruteForceDetected
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: security
+              category: intrusion-detection
+              job: node-exporter
+              instance: docker-host
+            exp_annotations:
+              summary: "SSH brute force on docker-host"
+              description: "32.0 failed logins/min. Threshold: 10. Blokir IP asal (firewall/fail2ban)."
+              runbook: "https://wiki.stt-nf.ac.id/security/ssh-bruteforce"
+      - eval_time: 5m
+        alertname: UnauthorizedAPISpike
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: security
+              category: access-control
+              instance: nginx-app
+            exp_annotations:
+              summary: "Lonjakan akses unauthorized (401/403) di nginx-app"
+              description: "80 request 401/403 per menit. Kemungkinan credential stuffing atau scanning endpoint."
+              runbook: "https://wiki.stt-nf.ac.id/security/unauthorized-api"

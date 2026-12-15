@@ -1,0 +1,152 @@
+# =============================================================
+# CI/CD — Deploy & Verify Security Monitoring Stack (Bonus P13)
+# 1. Validasi config (promtool, amtool, docker compose config)
+# 2. Deploy stack dengan docker compose
+# 3. Jalankan simulasi serangan
+# 4. Verifikasi: Prometheus targets UP, index ES terisi,
+#    dashboard Grafana ter-import, alert rules valid & firing
+# Password diambil dari GitHub Secrets jika ada.
+# =============================================================
+name: Deploy with Security Monitoring
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROM_IMAGE: prom/prometheus:v3.1.0
+  AM_IMAGE: prom/alertmanager:v0.27.0
+
+jobs:
+  validate-config:
+    name: Validate configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Alert Rules (promtool check rules)
+        run: |
+          docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool $PROM_IMAGE \
+            check rules /p/rules/security_rules.yml
+
+      - name: Unit test Alert Rules (promtool test rules)
+        run: |
+          docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool $PROM_IMAGE \
+            test rules /p/tests/security_rules_test.yml
+
+      - name: Validate prometheus.yml
+        run: |
+          docker run --rm -v "$PWD/prometheus:/etc/prometheus" --entrypoint promtool $PROM_IMAGE \
+            check config /etc/prometheus/prometheus.yml
+
+      - name: Validate alertmanager.yml
+        run: |
+          docker run --rm -v "$PWD/prometheus:/p" --entrypoint amtool $AM_IMAGE \
+            check-config /p/alertmanager.yml
+
+      - name: Validate docker-compose.yml
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+
+  deploy-and-verify:
+    name: Deploy & verify stack
+    needs: validate-config
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare .env (pakai GitHub Secrets jika tersedia)
+        env:
+          ELASTIC_PASSWORD: ${{ secrets.ELASTIC_PASSWORD }}
+          KIBANA_PASSWORD: ${{ secrets.KIBANA_PASSWORD }}
+          GRAFANA_PASSWORD: ${{ secrets.GRAFANA_PASSWORD }}
+        run: |
+          cp .env.example .env
+          [ -n "$ELASTIC_PASSWORD" ] && sed -i "s|^ELASTIC_PASSWORD=.*|ELASTIC_PASSWORD=$ELASTIC_PASSWORD|" .env
+          [ -n "$KIBANA_PASSWORD" ]  && sed -i "s|^KIBANA_PASSWORD=.*|KIBANA_PASSWORD=$KIBANA_PASSWORD|" .env
+          [ -n "$GRAFANA_PASSWORD" ] && sed -i "s|^GRAFANA_PASSWORD=.*|GRAFANA_PASSWORD=$GRAFANA_PASSWORD|" .env
+          # simpan ke env job untuk step berikutnya
+          grep -E '^(ELASTIC_PASSWORD|GRAFANA_PASSWORD)=' .env >> "$GITHUB_ENV"
+          sudo sysctl -w vm.max_map_count=262144
+
+      - name: Deploy Stack
+        run: |
+          docker compose up -d
+          docker compose ps
+
+      - name: Wait for Elasticsearch, Kibana, Grafana, Prometheus
+        run: |
+          wait_for() {  # wait_for <nama> <cmd>
+            for i in $(seq 1 60); do
+              if eval "$2" >/dev/null 2>&1; then echo "OK: $1"; return 0; fi
+              sleep 10
+            done
+            echo "TIMEOUT: $1"; docker compose logs --tail=80; return 1
+          }
+          wait_for elasticsearch "curl -sf -u elastic:$ELASTIC_PASSWORD http://localhost:9200/_cluster/health"
+          wait_for prometheus    "curl -sf http://localhost:9090/-/ready"
+          wait_for grafana       "curl -sf http://localhost:3000/api/health"
+          wait_for kibana        "curl -s -I http://localhost:5601 | grep -q '302 Found'"
+
+      - name: Run attack simulation (3 menit)
+        run: SIM_DURATION=180 docker compose --profile simulate run --rm traffic-gen
+
+      - name: Verify Prometheus Targets (semua UP)
+        run: |
+          for i in $(seq 1 12); do
+            UNHEALTHY=$(curl -s http://localhost:9090/api/v1/targets \
+              | jq -r '.data.activeTargets[] | select(.health != "up") | .labels.job')
+            [ -z "$UNHEALTHY" ] && break
+            echo "Belum UP: $UNHEALTHY — tunggu..."; sleep 10
+          done
+          curl -s http://localhost:9090/api/v1/targets \
+            | jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.health)\t\(.scrapeUrl)"'
+          if [ -n "$UNHEALTHY" ]; then echo "Target DOWN: $UNHEALTHY"; exit 1; fi
+
+      - name: Check Elasticsearch Index (>= 100 dokumen)
+        run: |
+          for i in $(seq 1 18); do
+            COUNT=$(curl -s -u "elastic:$ELASTIC_PASSWORD" \
+              "http://localhost:9200/security-logs-*/_count" | jq -r '.count // 0')
+            echo "security-logs-* count: $COUNT"
+            [ "$COUNT" -ge 100 ] && break
+            sleep 10
+          done
+          [ "$COUNT" -ge 100 ] || exit 1
+          echo "SSH brute-force candidates:"
+          curl -s -u "elastic:$ELASTIC_PASSWORD" \
+            "http://localhost:9200/security-logs-*/_count?q=tags:ssh_brute_force_candidate" | jq '.count'
+
+      - name: Verify Grafana dashboard imported
+        run: |
+          RES=$(curl -s -u "admin:$GRAFANA_PASSWORD" \
+            "http://localhost:3000/api/dashboards/uid/devsecops-security-p13")
+          echo "$RES" | jq -r '.dashboard.title'
+          PANELS=$(echo "$RES" | jq '[.dashboard.panels[] | select(.type != "row")] | length')
+          echo "Jumlah panel: $PANELS"
+          [ "$PANELS" -ge 6 ] || exit 1
+
+      - name: Verify alert rules loaded & firing
+        run: |
+          curl -s http://localhost:9090/api/v1/rules \
+            | jq -r '.data.groups[].rules[] | "\(.name)\t\(.health)\t\(.state)"'
+          BAD=$(curl -s http://localhost:9090/api/v1/rules | jq -r '.data.groups[].rules[] | select(.health != "ok") | .name')
+          [ -z "$BAD" ] || { echo "Rule error: $BAD"; exit 1; }
+          echo "Alerts aktif:"
+          curl -s http://localhost:9090/api/v1/alerts | jq -r '.data.alerts[] | "\(.labels.alertname)\t\(.state)"'
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

@@ -1,0 +1,85 @@
+# =============================================================
+# Filebeat Configuration
+# Pertemuan 13: Security Monitoring & Observability
+# =============================================================
+# Filebeat mengumpulkan log dari:
+#   1. Nginx access & error logs
+#   2. Auth log (SSH) — simulasi di ./logs/auth/auth.log
+#   3. Docker container logs (semua container)
+# Semua dikirim ke Logstash (pipeline security.conf)
+# =============================================================
+
+filebeat.inputs:
+
+  # 1. Nginx Access Log
+  - type: log
+    id: nginx-access
+    enabled: true
+    paths:
+      - /var/log/nginx/access.log
+    fields:
+      log_type: nginx_access
+    fields_under_root: false
+    close_inactive: 5m
+    scan_frequency: 10s
+    tags: ["nginx", "access"]
+
+  # 2. Nginx Error Log
+  - type: log
+    id: nginx-error
+    enabled: true
+    paths:
+      - /var/log/nginx/error.log
+    fields:
+      log_type: nginx_error
+    fields_under_root: false
+    tags: ["nginx", "error"]
+
+  # 3. SSH Auth Log (format syslog /var/log/auth.log)
+  #    Di lab ini berasal dari ./logs/auth/auth.log (diisi skrip simulasi).
+  #    Di server Linux asli, bisa ganti mount ke /var/log/auth.log host.
+  - type: log
+    id: ssh-auth
+    enabled: true
+    paths:
+      - /var/log/auth-sim/auth.log
+    fields:
+      log_type: auth
+    fields_under_root: false
+    scan_frequency: 5s
+    tags: ["auth", "ssh"]
+
+  # 4. Docker Container Logs
+  #    (autodiscover dari file dosen DIHAPUS karena membaca file
+  #     yang sama dua kali -> dokumen duplikat)
+  - type: container
+    id: docker-containers
+    enabled: true
+    paths:
+      - /var/lib/docker/containers/*/*.log
+    stream: all
+    fields:
+      log_type: docker
+    fields_under_root: false
+    tags: ["docker"]
+    close_timeout: 1h
+
+processors:
+  - add_host_metadata:
+      when.not.contains.tags: forwarded
+  - add_docker_metadata:
+      host: "unix:///var/run/docker.sock"
+  - drop_fields:
+      fields: ["agent.ephemeral_id", "agent.hostname", "agent.id", "agent.type", "agent.version"]
+      ignore_missing: true
+
+# Output ke Logstash
+output.logstash:
+  hosts: ["logstash:5044"]
+
+logging.level: info
+logging.to_files: false
+logging.to_stderr: true
+
+setup.template.enabled: false
+setup.ilm.enabled: false

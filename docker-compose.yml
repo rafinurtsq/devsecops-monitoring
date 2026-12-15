@@ -1,0 +1,358 @@
+# =============================================================
+# DevSecOps Monitoring Stack — Docker Compose
+# Pertemuan 13: Security Monitoring & Observability
+# (versi diperbaiki dari file dosen — lihat CHANGELOG-PERBAIKAN.md)
+# =============================================================
+# LOG PIPELINE     : Filebeat -> Logstash -> Elasticsearch -> Kibana (SIEM)
+# METRICS PIPELINE : Node/Nginx/Nginxlog/Blackbox Exporter -> Prometheus -> Alertmanager
+# VISUALIZATION    : Prometheus + Elasticsearch -> Grafana (dashboard + unified alerting)
+# =============================================================
+# Catatan keamanan: semua port hanya di-bind ke 127.0.0.1 agar
+# tidak terekspos ke jaringan lain (LAN/WiFi kampus).
+# =============================================================
+
+name: devsecops-monitoring
+
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  esdata:
+  prometheusdata:
+  grafanadata:
+  alertmanagerdata:
+  textfile:        # dipakai bersama auth-log-exporter -> node-exporter
+
+services:
+
+  # ============================================================
+  # ELASTICSEARCH — log storage & search engine
+  # ============================================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - xpack.security.authc.api_key.enabled=true
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile:  { soft: 65536, hard: 65536 }
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT}:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:${ELASTIC_PASSWORD} http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # SETUP — set password user kibana_system (sekali jalan lalu exit)
+  # Kibana 8.x MENOLAK login ke ES memakai superuser "elastic",
+  # jadi harus memakai service account "kibana_system".
+  # ============================================================
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: es-setup
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - KIBANA_PASSWORD=${KIBANA_PASSWORD}
+    command:
+      - bash
+      - -c
+      - |
+        echo "Menunggu Elasticsearch..."
+        until curl -s -u "elastic:$${ELASTIC_PASSWORD}" http://elasticsearch:9200 | grep -q "cluster_name"; do sleep 5; done
+        echo "Set password kibana_system..."
+        until curl -s -X POST -u "elastic:$${ELASTIC_PASSWORD}" -H "Content-Type: application/json" http://elasticsearch:9200/_security/user/kibana_system/_password -d "{\"password\":\"$${KIBANA_PASSWORD}\"}" | grep -q "^{}"; do sleep 5; done
+        echo "Setup selesai: password kibana_system sudah di-set."
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks: [monitoring]
+    restart: "no"
+
+  # ============================================================
+  # KIBANA — visualisasi log & SIEM (Security app)
+  # ============================================================
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION}
+    container_name: kibana
+    environment:
+      - SERVERNAME=kibana
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      # Wajib untuk Alerting & Detection Rules (Kibana SIEM)
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+    ports:
+      - "127.0.0.1:${KIBANA_PORT}:5601"
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      # Tanpa login, Kibana yang sudah siap akan redirect (302) ke /login
+      test: ["CMD-SHELL", "curl -s -I http://localhost:5601 | grep -q 'HTTP/1.1 302 Found'"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 90s
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # LOGSTASH — pipeline parsing log (Grok + GeoIP + UserAgent)
+  # ============================================================
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELASTIC_VERSION}
+    container_name: logstash
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "LS_JAVA_OPTS=-Xms512m -Xmx512m"
+      - XPACK_MONITORING_ENABLED=false
+    ports:
+      - "127.0.0.1:${LOGSTASH_BEATS_PORT}:5044"
+      - "127.0.0.1:${LOGSTASH_TCP_PORT}:5000"
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # FILEBEAT — log shipper (nginx, auth.log, docker logs)
+  # ============================================================
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:${ELASTIC_VERSION}
+    container_name: filebeat
+    user: root
+    volumes:
+      - ./filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - ./nginx/logs:/var/log/nginx:ro
+      - ./logs/auth:/var/log/auth-sim:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      logstash:
+        condition: service_started
+    command: filebeat -e --strict.perms=false
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # NGINX — simulasi aplikasi web (sumber traffic & log)
+  # ============================================================
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: nginx-app
+    ports:
+      - "127.0.0.1:${NGINX_PORT}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/html:/usr/share/nginx/html:ro
+      - ./nginx/logs:/var/log/nginx
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # NGINX EXPORTER — stub_status (active connections, total req)
+  # ============================================================
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.1.0
+    container_name: nginx-exporter
+    command:
+      - '--nginx.scrape-uri=http://nginx/nginx_status'
+    ports:
+      - "127.0.0.1:${NGINX_EXPORTER_PORT}:9113"
+    depends_on: [nginx]
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # NGINXLOG EXPORTER — metrics dari access.log
+  # (request per status code + histogram latency untuk P95)
+  # stub_status TIDAK punya label status & latency, jadi exporter
+  # ini dibutuhkan untuk panel HTTP 5xx, 401 spike, dan P95.
+  # ============================================================
+  nginxlog-exporter:
+    image: quay.io/martinhelmich/prometheus-nginxlog-exporter:v1
+    container_name: nginxlog-exporter
+    command: ["-config-file", "/etc/prometheus-nginxlog-exporter.hcl"]
+    ports:
+      - "127.0.0.1:${NGINXLOG_EXPORTER_PORT}:4040"
+    volumes:
+      - ./prometheus/nginxlog-exporter.hcl:/etc/prometheus-nginxlog-exporter.hcl:ro
+      - ./nginx/logs:/var/log/nginx:ro
+    depends_on:
+      nginx:
+        condition: service_healthy
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # AUTH-LOG EXPORTER — hitung "Failed password" di auth.log
+  # dan tulis metric auth_failed_total ke textfile collector
+  # node-exporter.
+  # ============================================================
+  auth-log-exporter:
+    image: busybox:1.36
+    container_name: auth-log-exporter
+    command: ["sh", "/scripts/auth_metrics.sh"]
+    volumes:
+      - ./logs/auth:/var/log/auth-sim:ro
+      - ./scripts:/scripts:ro
+      - textfile:/textfile
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # NODE EXPORTER — metrics OS/host (CPU, RAM, disk, network)
+  # ============================================================
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: node-exporter
+    command:
+      - '--path.rootfs=/host'
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|parent-distro|mnt/wsl|mnt/wslg)($$|/)'
+      - '--collector.textfile.directory=/textfile'
+    ports:
+      - "127.0.0.1:${NODE_EXPORTER_PORT}:9100"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro
+      - textfile:/textfile:ro
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # BLACKBOX EXPORTER — HTTP endpoint probing (up/down + latency)
+  # ============================================================
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: blackbox-exporter
+    command: ['--config.file=/etc/blackbox/blackbox.yml']
+    ports:
+      - "127.0.0.1:${BLACKBOX_PORT}:9115"
+    volumes:
+      - ./prometheus/blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # PROMETHEUS — metrics collection & alert evaluation
+  # (flag --web.console.* dihapus: tidak ada lagi di Prometheus 3.x)
+  # ============================================================
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheusdata:/prometheus
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # ALERTMANAGER — alert routing & notification
+  # ============================================================
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT}:9093"
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanagerdata:/alertmanager
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # WEBHOOK RECEIVER — contact point notifikasi alert (lab)
+  # Semua notifikasi Alertmanager & Grafana dicetak ke log:
+  #   docker compose logs -f webhook-receiver
+  # ============================================================
+  webhook-receiver:
+    image: mendhak/http-https-echo:31
+    container_name: webhook-receiver
+    environment:
+      - HTTP_PORT=8080
+      - LOG_WITHOUT_NEWLINE=true
+    ports:
+      - "127.0.0.1:${WEBHOOK_PORT}:8080"
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # GRAFANA — dashboard & unified alerting
+  # ============================================================
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION}
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_DOMAIN=localhost
+      - GF_UNIFIED_ALERTING_ENABLED=true
+      # dipakai oleh provisioning datasource Elasticsearch (tidak hardcode password)
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT}:3000"
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, elasticsearch]
+    networks: [monitoring]
+    restart: unless-stopped
+
+  # ============================================================
+  # TRAFFIC GENERATOR — simulasi serangan (TIDAK ikut "up")
+  # Jalankan manual:
+  #   docker compose --profile simulate run --rm traffic-gen
+  # ============================================================
+  traffic-gen:
+    image: curlimages/curl:8.10.1
+    container_name: traffic-gen
+    profiles: ["simulate"]
+    user: root
+    entrypoint: ["sh", "/scripts/simulate-attack.sh"]
+    environment:
+      - DURATION=${SIM_DURATION:-300}
+      - TARGET=http://nginx
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./nginx/logs:/sim/nginx
+      - ./logs/auth:/sim/auth
+    networks: [monitoring]

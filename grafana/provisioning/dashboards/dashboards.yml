@@ -1,0 +1,17 @@
+# =============================================================
+# Grafana Dashboard Provisioning — Pertemuan 13
+# Load semua file JSON di /var/lib/grafana/dashboards
+# =============================================================
+apiVersion: 1
+
+providers:
+  - name: 'Security Dashboards'
+    orgId: 1
+    folder: 'Security Monitoring'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

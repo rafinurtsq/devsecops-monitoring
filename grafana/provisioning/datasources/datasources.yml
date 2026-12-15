@@ -1,0 +1,46 @@
+# =============================================================
+# Grafana Datasource Provisioning — Pertemuan 13
+# Password Elasticsearch diambil dari environment variable
+# (TIDAK di-hardcode seperti file asli dosen).
+# =============================================================
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus_ds
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: "15s"
+      queryTimeout: 60s
+
+  - name: Elasticsearch
+    type: elasticsearch
+    uid: elasticsearch_ds
+    access: proxy
+    url: http://elasticsearch:9200
+    editable: false
+    basicAuth: true
+    basicAuthUser: elastic
+    secureJsonData:
+      basicAuthPassword: $ELASTIC_PASSWORD
+    jsonData:
+      index: "security-logs-*"
+      timeField: "@timestamp"
+      esVersion: "8.0.0"
+      logMessageField: "message"
+      maxConcurrentShardRequests: 5
+
+  - name: Alertmanager
+    type: alertmanager
+    uid: alertmanager_ds
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

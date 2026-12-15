@@ -1,0 +1,4 @@
+# Paksa line ending LF agar skrip & config tetap jalan di container Linux
+# (penting untuk pengguna Windows)
+* text=auto eol=lf
+*.sh text eol=lf

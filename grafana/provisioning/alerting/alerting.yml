@@ -1,0 +1,75 @@
+# =============================================================
+# Grafana Unified Alerting Provisioning — Pertemuan 13
+#  - Contact point : webhook -> container webhook-receiver
+#  - Policy        : semua alert Grafana dikirim ke contact point itu
+#  - Rule          : Failed Logins/min > 10 (panel "Stat + Alert")
+# Cek notifikasi:  docker compose logs -f webhook-receiver
+# =============================================================
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: security-webhook
+    receivers:
+      - uid: security-webhook-cp
+        type: webhook
+        settings:
+          url: http://webhook-receiver:8080/grafana
+          httpMethod: POST
+        disableResolveMessage: false
+
+policies:
+  - orgId: 1
+    receiver: security-webhook
+    group_by: ['grafana_folder', 'alertname']
+    group_wait: 30s
+    group_interval: 1m
+    repeat_interval: 1h
+
+groups:
+  - orgId: 1
+    name: security-alerts
+    folder: Security Monitoring
+    interval: 1m
+    rules:
+      - uid: failed-logins-high
+        title: Failed Logins per Minute Tinggi
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus_ds
+            model:
+              refId: A
+              expr: sum(rate(auth_failed_total[5m])) * 60
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [10] }
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: "SSH brute force: failed logins/min melebihi 10"
+          description: "Failed logins per menit melebihi 10. Lihat panel Failed Logins / min dan log SSH di Kibana."
+          __dashboardUid__: devsecops-security-p13
+          __panelId__: "3"
+        labels:
+          severity: critical
+          team: security

@@ -1,0 +1,137 @@
+# =============================================================
+# Prometheus Security Alert Rules
+# Pertemuan 13: Security Monitoring & Observability
+# Validasi:  promtool check rules prometheus/rules/security_rules.yml
+# =============================================================
+
+groups:
+
+  # ============================================================
+  # Group 1: Security critical (SSH brute force & unauthorized)
+  # ============================================================
+  - name: security_critical
+    interval: 15s
+    rules:
+
+      # > 10 failed SSH login per menit (rata-rata 5 menit)
+      - alert: SSHBruteForceDetected
+        expr: rate(auth_failed_total[5m]) * 60 > 10
+        for: 2m
+        labels:
+          severity: critical
+          team: security
+          category: intrusion-detection
+        annotations:
+          summary: "SSH brute force on {{ $labels.instance }}"
+          description: "{{ $value | printf \"%.1f\" }} failed logins/min. Threshold: 10. Blokir IP asal (firewall/fail2ban)."
+          runbook: "https://wiki.stt-nf.ac.id/security/ssh-bruteforce"
+
+      # > 50 request 401/403 per menit selama 1 menit
+      - alert: UnauthorizedAPISpike
+        expr: sum by (instance) (rate(http_requests_total{status=~"401|403"}[2m])) * 60 > 50
+        for: 1m
+        labels:
+          severity: warning
+          team: security
+          category: access-control
+        annotations:
+          summary: "Lonjakan akses unauthorized (401/403) di {{ $labels.instance }}"
+          description: "{{ $value | printf \"%.0f\" }} request 401/403 per menit. Kemungkinan credential stuffing atau scanning endpoint."
+          runbook: "https://wiki.stt-nf.ac.id/security/unauthorized-api"
+
+      # Error rate 5xx > 5% dari total request
+      - alert: HighHTTP5xxErrorRate
+        expr: |
+          sum by (instance) (rate(http_requests_total{status=~"5.."}[5m]))
+            / sum by (instance) (rate(http_requests_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+          team: ops
+          category: availability
+        annotations:
+          summary: "HTTP 5xx error rate > 5% di {{ $labels.instance }}"
+          description: "Error rate 5xx mencapai {{ $value | humanizePercentage }}."
+
+  # ============================================================
+  # Group 2: Infrastructure
+  # ============================================================
+  - name: infrastructure_security
+    rules:
+
+      # Versi Kubernetes (sesuai modul). Di Docker Compose metric
+      # kube_* tidak ada, sehingga rule ini valid tapi tidak akan firing.
+      - alert: ContainerCrashLoop
+        expr: increase(kube_pod_container_status_restarts_total[30m]) > 5
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          category: stability
+        annotations:
+          summary: "Container {{ $labels.container }} crash loop"
+          description: "Restart {{ $value | humanize }} kali dalam 30 menit."
+
+      # Versi Docker Compose: target tidak bisa di-scrape
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: ops
+          category: availability
+        annotations:
+          summary: "Service {{ $labels.job }} down"
+          description: "Prometheus tidak bisa scrape {{ $labels.job }} ({{ $labels.instance }}) > 1 menit."
+
+      # Endpoint HTTP gagal di-probe oleh blackbox exporter
+      - alert: EndpointProbeFailed
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 1m
+        labels:
+          severity: warning
+          team: ops
+          category: availability
+        annotations:
+          summary: "Endpoint {{ $labels.instance }} tidak merespons 2xx"
+
+      # Disk terpakai > 90%
+      - alert: DiskSpaceCritical
+        expr: |
+          (1 - node_filesystem_free_bytes{fstype!~"tmpfs|overlay|squashfs"}
+             / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}) * 100 > 90
+        for: 5m
+        labels:
+          severity: critical
+          team: ops
+          category: storage
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} terpakai > 90%"
+          description: "Disk terpakai {{ $value | printf \"%.1f\" }}%. Bersihkan log lama Elasticsearch/Prometheus."
+
+  # ============================================================
+  # Group 3: Resource anomalies (indikasi crypto mining / DoS)
+  # ============================================================
+  - name: resource_anomalies
+    rules:
+      - alert: HighCPUUsage
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+        for: 10m
+        labels:
+          severity: warning
+          team: security
+          category: resource-abuse
+        annotations:
+          summary: "CPU > 90% di {{ $labels.instance }}"
+          description: "CPU {{ $value | printf \"%.1f\" }}% selama > 10 menit (cek crypto mining / DoS)."
+
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          category: resource
+        annotations:
+          summary: "Memory > 85% di {{ $labels.instance }}"
+          description: "Memory {{ $value | printf \"%.1f\" }}% — risiko OOM killer."

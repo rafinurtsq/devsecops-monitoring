@@ -1,0 +1,6 @@
+# Rahasia — jangan di-commit
+.env
+# Log runtime
+nginx/logs/*.log
+logs/auth/*.log
+!**/.gitkeep
